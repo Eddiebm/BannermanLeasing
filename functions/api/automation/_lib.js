@@ -73,56 +73,102 @@ export function buildQueueRows(startDate = new Date(), days = 365) {
   return rows;
 }
 
-export async function supabaseRequest(env, path, method = "GET", body) {
-  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
-    throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
-  }
+// ── Neon DB helpers (replaced Supabase REST) ─────────────────────────────────
+// Accepts the same PostgREST-style path strings callers already pass.
+// Operators supported: eq, lte, gte, lt, gt, neq
+// POST uses ON CONFLICT (task_id) DO UPDATE (merge-duplicates behaviour).
 
-  const prefer = method === "POST"
-    ? "resolution=merge-duplicates,return=representation"
-    : "return=representation";
-  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/${path}`, {
-    method,
-    headers: {
-      "Content-Type": "application/json",
-      apikey: env.SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
-      Prefer: prefer,
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+function _parsePostgREST(path) {
+  const qMark = path.indexOf("?");
+  const table = qMark === -1 ? path : path.slice(0, qMark);
+  const params = new URLSearchParams(qMark === -1 ? "" : path.slice(qMark + 1));
+  const filters = [];
+  const orderBy = [];
+  let limit = null;
+  let select = null;
+  const opMap = { eq: "=", lte: "<=", gte: ">=", lt: "<", gt: ">", neq: "!=" };
 
-  const text = await response.text();
-  if (!response.ok) {
-    throw new Error(`Supabase ${method} ${path} failed (${response.status}): ${text}`);
+  for (const [key, raw] of params.entries()) {
+    if (key === "select") {
+      select = raw.split(",").map((c) => c.trim());
+    } else if (key === "order") {
+      for (const part of raw.split(",")) {
+        const [col, dir = "asc"] = part.trim().split(".");
+        orderBy.push(`${col} ${dir.toUpperCase() === "DESC" ? "DESC" : "ASC"}`);
+      }
+    } else if (key === "limit") {
+      limit = Math.max(1, Math.min(500, parseInt(raw, 10) || 10));
+    } else {
+      const dotIdx = raw.indexOf(".");
+      if (dotIdx !== -1) {
+        const op = opMap[raw.slice(0, dotIdx)] || "=";
+        filters.push({ col: key, op, val: decodeURIComponent(raw.slice(dotIdx + 1)) });
+      }
+    }
   }
-  return text ? JSON.parse(text) : null;
+  return { table, filters, select, orderBy, limit };
 }
 
-/**
- * Get row count for a Supabase query (uses Prefer: count=exact).
- * @param {object} env
- * @param {string} path e.g. "cm_tasks?status=eq.pending"
- * @returns {Promise<number>}
- */
-export async function supabaseCount(env, path) {
-  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
-    throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
+async function _neonSql(env, query, params = []) {
+  if (!env.DATABASE_URL) throw new Error("DATABASE_URL is not set");
+  const { neon } = await import("@neondatabase/serverless");
+  return neon(env.DATABASE_URL)(query, params);
+}
+
+export async function supabaseRequest(env, path, method = "GET", body) {
+  const { table, filters, select, orderBy, limit } = _parsePostgREST(path);
+
+  if (method === "GET") {
+    const cols = select ? select.join(", ") : "*";
+    const vals = filters.map((f) => f.val);
+    const where = filters.length
+      ? "WHERE " + filters.map((f, i) => `${f.col} ${f.op} $${i + 1}`).join(" AND ")
+      : "";
+    const order = orderBy.length ? `ORDER BY ${orderBy.join(", ")}` : "";
+    const lim = limit ? `LIMIT ${limit}` : "";
+    return _neonSql(env, `SELECT ${cols} FROM ${table} ${where} ${order} ${lim}`.replace(/\s+/g, " ").trim(), vals);
   }
-  const sep = path.includes("?") ? "&" : "?";
-  const url = `${env.SUPABASE_URL}/rest/v1/${path}${sep}select=task_id&limit=0`;
-  const response = await fetch(url, {
-    method: "GET",
-    headers: {
-      apikey: env.SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
-      Prefer: "count=exact",
-    },
-  });
-  const range = response.headers.get("Content-Range");
-  if (!range) return 0;
-  const m = range.match(/\/(\d+)$/);
-  return m ? parseInt(m[1], 10) : 0;
+
+  if (method === "POST") {
+    const rows = Array.isArray(body) ? body : [body];
+    if (!rows.length) return [];
+    const cols = Object.keys(rows[0]);
+    const allVals = [];
+    const placeholders = rows.map((row, ri) => {
+      cols.forEach((c) => allVals.push(row[c] ?? null));
+      return `(${cols.map((_, ci) => `$${ri * cols.length + ci + 1}`).join(", ")})`;
+    });
+    const updateCols = cols.filter((c) => c !== "task_id");
+    const onConflict = updateCols.length
+      ? `ON CONFLICT (task_id) DO UPDATE SET ${updateCols.map((c) => `${c} = EXCLUDED.${c}`).join(", ")}`
+      : "ON CONFLICT (task_id) DO NOTHING";
+    return _neonSql(env, `INSERT INTO ${table} (${cols.join(", ")}) VALUES ${placeholders.join(", ")} ${onConflict}`, allVals);
+  }
+
+  if (method === "PATCH") {
+    const updateCols = Object.keys(body);
+    const setVals = updateCols.map((c) => body[c]);
+    const setClauses = updateCols.map((c, i) => `${c} = $${i + 1}`).join(", ");
+    const filterVals = filters.map((f) => f.val);
+    const whereClauses = filters.map((f, i) => `${f.col} ${f.op} $${setVals.length + i + 1}`).join(" AND ");
+    return _neonSql(
+      env,
+      `UPDATE ${table} SET ${setClauses}${whereClauses ? ` WHERE ${whereClauses}` : ""}`,
+      [...setVals, ...filterVals]
+    );
+  }
+
+  throw new Error(`Unsupported method: ${method}`);
+}
+
+export async function supabaseCount(env, path) {
+  const { table, filters } = _parsePostgREST(path);
+  const vals = filters.map((f) => f.val);
+  const where = filters.length
+    ? "WHERE " + filters.map((f, i) => `${f.col} ${f.op} $${i + 1}`).join(" AND ")
+    : "";
+  const rows = await _neonSql(env, `SELECT COUNT(*) AS n FROM ${table} ${where}`.trim(), vals);
+  return parseInt(rows[0]?.n ?? "0", 10);
 }
 
 export function topicForWeek(week) {
