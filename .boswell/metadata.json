@@ -1,6 +1,6 @@
 {
   "repo": "BannermanLeasing",
-  "run_at": "2026-05-23 05:10",
+  "run_at": "2026-05-23 07:09",
   "stack": [
     "Anthropic",
     "Cloudflare Pages",
@@ -13,5 +13,5 @@
   "secret_warnings_count": 0,
   "leak_findings": [],
   "files_scanned": 33,
-  "cost_usd": 0.1911
+  "cost_usd": 0.1901
 }
